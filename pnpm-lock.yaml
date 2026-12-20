@@ -678,6 +678,9 @@ importers:
       glob:
         specifier: ^11.0.1
         version: 11.1.0
+      mitata:
+        specifier: ^1.0.34
+        version: 1.0.34
       mssql:
         specifier: ^11.0.1
         version: 11.0.1(supports-color@10.2.2)

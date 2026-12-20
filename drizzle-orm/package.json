@@ -9,6 +9,9 @@
 		"b": "pnpm build",
 		"test:types": "cd type-tests && tsc7",
 		"test": "vitest run",
+		"bench": "bun bench/index.ts",
+		"bench:node": "bun build bench/index.ts --target=node --packages=external --outfile=bench/dist/index.mjs && node bench/dist/index.mjs",
+		"bench:compare": "bun bench/compare.ts",
 		"pack": "(cd dist && npm pack --pack-destination ..) && rm -f package.tgz && mv *.tgz package.tgz",
 		"pack:artifact": "pnpm run pack",
 		"publish": "npm publish package.tgz"
@@ -306,6 +309,7 @@
 		"effect": "4.1.4",
 		"expo-sqlite": "^14.0.0",
 		"glob": "^11.0.1",
+		"mitata": "^1.0.34",
 		"mssql": "^11.0.1",
 		"mysql2": "^3.14.1",
 		"pg": "^8.11.0",
