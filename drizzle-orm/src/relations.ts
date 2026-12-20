@@ -663,61 +663,130 @@ export interface BuildRelationalQueryResult<
 	sql: TTable | SQL;
 }
 
+const enum SelectionItemKind {
+	/** A column that returns the value of the driver as it is */
+	PlainColumn,
+	Column,
+	SQL,
+	AliasedSQL,
+	One,
+	Many,
+}
+
+interface RelationalRowMapping {
+	tablesConfig: TablesRelationalConfig;
+	tableConfig: TableRelationalConfig;
+	items: {
+		kind: SelectionItemKind;
+		tsKey: string;
+		field: Column | SQL | SQL.Aliased;
+		relationTableConfig: TableRelationalConfig;
+		selection: BuildRelationalQueryResult['selection'];
+	}[];
+}
+
+const relationalRowMappings = new WeakMap<BuildRelationalQueryResult['selection'], RelationalRowMapping>();
+
+function buildRelationalRowMapping(
+	tablesConfig: TablesRelationalConfig,
+	tableConfig: TableRelationalConfig,
+	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
+): RelationalRowMapping {
+	return {
+		tablesConfig,
+		tableConfig,
+		items: buildQueryResultSelection.map((selectionItem) => {
+			const field = selectionItem.field!;
+			let kind: SelectionItemKind;
+			if (selectionItem.isJson) {
+				kind = is(tableConfig.relations[selectionItem.tsKey]!, One) ? SelectionItemKind.One : SelectionItemKind.Many;
+			} else if (is(field, Column)) {
+				kind = field.mapFromDriverValue === Column.prototype.mapFromDriverValue
+					? SelectionItemKind.PlainColumn
+					: SelectionItemKind.Column;
+			} else {
+				kind = is(field, SQL) ? SelectionItemKind.SQL : SelectionItemKind.AliasedSQL;
+			}
+
+			return {
+				kind,
+				tsKey: selectionItem.tsKey,
+				field,
+				relationTableConfig: tablesConfig[selectionItem.relationTableTsKey!]!,
+				selection: selectionItem.selection,
+			};
+		}),
+	};
+}
+
+function returnValue(value: unknown): unknown {
+	return value;
+}
+
 export function mapRelationalRow(
 	tablesConfig: TablesRelationalConfig,
 	tableConfig: TableRelationalConfig,
 	row: unknown[],
 	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
-	mapColumnValue: (value: unknown) => unknown = (value) => value,
+	mapColumnValue: (value: unknown) => unknown = returnValue,
 ): Record<string, unknown> {
+	// What to do with each value depends only on the selection, so it is worked out once and not for every row
+	let mapping = relationalRowMappings.get(buildQueryResultSelection);
+	if (mapping === undefined || mapping.tableConfig !== tableConfig || mapping.tablesConfig !== tablesConfig) {
+		mapping = buildRelationalRowMapping(tablesConfig, tableConfig, buildQueryResultSelection);
+		relationalRowMappings.set(buildQueryResultSelection, mapping);
+	}
+
 	const result: Record<string, unknown> = {};
 
-	for (
-		const [
-			selectionItemIndex,
-			selectionItem,
-		] of buildQueryResultSelection.entries()
-	) {
-		if (selectionItem.isJson) {
-			const relation = tableConfig.relations[selectionItem.tsKey]!;
-			const rawSubRows = row[selectionItemIndex] as
-				| unknown[]
-				| null
-				| [null]
-				| string;
-			const subRows = typeof rawSubRows === 'string'
-				? (JSON.parse(rawSubRows) as unknown[])
-				: rawSubRows;
-			result[selectionItem.tsKey] = is(relation, One)
-				? subRows
-					&& mapRelationalRow(
-						tablesConfig,
-						tablesConfig[selectionItem.relationTableTsKey!]!,
-						subRows,
-						selectionItem.selection,
-						mapColumnValue,
-					)
-				: (subRows as unknown[][]).map((subRow) =>
-					mapRelationalRow(
-						tablesConfig,
-						tablesConfig[selectionItem.relationTableTsKey!]!,
-						subRow,
-						selectionItem.selection,
-						mapColumnValue,
-					)
-				);
-		} else {
-			const value = mapColumnValue(row[selectionItemIndex]);
-			const field = selectionItem.field!;
-			let decoder;
-			if (is(field, Column)) {
-				decoder = field;
-			} else if (is(field, SQL)) {
-				decoder = field.decoder;
-			} else {
-				decoder = field.sql.decoder;
+	let selectionItemIndex = 0;
+	for (const item of mapping.items) {
+		const rawValue = row[selectionItemIndex++];
+
+		if (item.kind === SelectionItemKind.One || item.kind === SelectionItemKind.Many) {
+			const subRows = typeof rawValue === 'string'
+				? (JSON.parse(rawValue) as unknown[])
+				: rawValue as unknown[] | null | [null];
+
+			if (item.kind === SelectionItemKind.One) {
+				result[item.tsKey] = subRows
+					&& mapRelationalRow(tablesConfig, item.relationTableConfig, subRows, item.selection, mapColumnValue);
+				continue;
 			}
-			result[selectionItem.tsKey] = value === null ? null : decoder.mapFromDriverValue(value);
+
+			const mappedSubRows: Record<string, unknown>[] = [];
+			for (const subRow of subRows as unknown[][]) {
+				mappedSubRows.push(
+					mapRelationalRow(tablesConfig, item.relationTableConfig, subRow, item.selection, mapColumnValue),
+				);
+			}
+			result[item.tsKey] = mappedSubRows;
+			continue;
+		}
+
+		const value = mapColumnValue === returnValue ? rawValue : mapColumnValue(rawValue);
+		if (value === null) {
+			result[item.tsKey] = null;
+			continue;
+		}
+
+		switch (item.kind) {
+			case SelectionItemKind.PlainColumn: {
+				result[item.tsKey] = value;
+				break;
+			}
+			case SelectionItemKind.Column: {
+				result[item.tsKey] = (item.field as Column).mapFromDriverValue(value);
+				break;
+			}
+			case SelectionItemKind.SQL: {
+				result[item.tsKey] = (item.field as SQL).decoder.mapFromDriverValue(value);
+				break;
+			}
+			case SelectionItemKind.AliasedSQL: {
+				result[item.tsKey] = (item.field as SQL.Aliased).sql.decoder.mapFromDriverValue(value);
+				break;
+			}
 		}
 	}
 
