@@ -232,13 +232,61 @@ export function jitCompatCheck(isEnabled?: boolean): boolean {
 	}
 }
 
+/** Where the values of a row go when its selection has nested objects */
+interface NestedObjectsLayout {
+	/** For every column, the object its value is written to: 0 is the row, the rest are numbered as they are made */
+	parents: number[];
+	/** For every column, the nested objects to make before its value is written, so that keys keep the order of columns */
+	openings: ({ parent: number; key: string; node: number }[] | undefined)[];
+	/** How many objects a row has, itself included */
+	size: number;
+}
+
+function layoutNestedObjects(columns: SelectedFieldsOrdered<AnyColumn>): NestedObjectsLayout {
+	const parents: number[] = new Array(columns.length);
+	const openings: NestedObjectsLayout['openings'] = new Array(columns.length);
+	// The object each object is in and its key there
+	const nodeParents: number[] = [-1];
+	const nodeKeys: string[] = [''];
+
+	for (let i = 0; i < columns.length; ++i) {
+		const { path } = columns[i]!;
+
+		let node = 0;
+		for (let p = 0; p < path.length - 1; ++p) {
+			const key = path[p]!;
+
+			// The columns of an object come one after another, so the one that was made last is looked at first
+			let child = nodeKeys.length - 1;
+			while (child > 0 && (nodeParents[child] !== node || nodeKeys[child] !== key)) --child;
+
+			if (child === 0) {
+				child = nodeKeys.length;
+				nodeParents.push(node);
+				nodeKeys.push(key);
+				(openings[i] ??= []).push({ parent: node, key, node: child });
+			}
+
+			node = child;
+		}
+
+		parents[i] = node;
+	}
+
+	return { parents, openings, size: nodeKeys.length };
+}
+
 export function makeDefaultQueryMapper<TResult>(
 	columns: SelectedFieldsOrdered<AnyColumn>,
 	nullableObjectPaths: string[] | undefined,
 ): RowsMapper<TResult> {
-	const interpretedData: (((v: any) => any) | undefined)[] = new Array(columns.length);
-	for (let i = 0; i < columns.length; ++i) {
-		const { field, fieldType, codec, arrayDimensions } = columns[i]!;
+	const { length: columnCount } = columns;
+	const interpretedData: (((v: any) => any) | undefined)[] = new Array(columnCount);
+	/** The key each value is written to, in the row or in one of its nested objects */
+	const keys: string[] = new Array(columnCount);
+	let hasNestedObjects = false;
+	for (let i = 0; i < columnCount; ++i) {
+		const { field, fieldType, codec, arrayDimensions, path } = columns[i]!;
 
 		let decoderSrc: DriverValueDecoder<unknown, unknown>;
 		switch (fieldType) {
@@ -265,7 +313,12 @@ export function makeDefaultQueryMapper<TResult>(
 		}
 
 		interpretedData[i] = decoder;
+		keys[i] = path[path.length - 1]!;
+		if (path.length > 1) hasNestedObjects = true;
 	}
+
+	// Where each value goes depends on the selection alone, so it's worked out here and not for every value of every row
+	const layout = hasNestedObjects ? layoutNestedObjects(columns) : undefined;
 
 	const targets = nullableObjectPaths?.length
 		? nullablePathTargets(columns, nullableObjectPaths)
@@ -274,31 +327,44 @@ export function makeDefaultQueryMapper<TResult>(
 	return ((rows) => {
 		const { length: rowLength } = rows;
 		const output: TResult[] = new Array(rowLength);
+		// The objects of the row that is being mapped, as the layout numbers them
+		const nodes: Record<string, any>[] = new Array(layout ? layout.size : 0);
+
 		for (let j = 0; j < rowLength; ++j) {
 			const row = rows[j]!;
 
 			const result: Record<string, any> = {};
 
-			for (let i = 0; i < columns.length; ++i) {
-				const { path } = columns[i]!;
+			if (layout === undefined) {
+				for (let i = 0; i < columnCount; ++i) {
+					const decoder = interpretedData[i];
+					const rawValue = row[i]!;
+					result[keys[i]!] = rawValue === null
+						? null
+						: decoder
+						? decoder(rawValue)
+						: rawValue;
+				}
+			} else {
+				const { parents, openings } = layout;
+				nodes[0] = result;
 
-				let node = result;
-				for (let p = 0; p < path.length; ++p) {
-					const pathChunk = path[p]!;
-					if (p < path.length - 1) {
-						if (!(pathChunk in node)) {
-							node[pathChunk] = {};
+				for (let i = 0; i < columnCount; ++i) {
+					const opened = openings[i];
+					if (opened !== undefined) {
+						for (let o = 0; o < opened.length; ++o) {
+							const { parent, key, node } = opened[o]!;
+							nodes[parent]![key] = nodes[node] = {};
 						}
-						node = node[pathChunk];
-					} else {
-						const decoder = interpretedData[i]!;
-						const rawValue = row[i]!;
-						node[pathChunk] = rawValue === null
-							? null
-							: decoder
-							? decoder(rawValue)
-							: rawValue;
 					}
+
+					const decoder = interpretedData[i];
+					const rawValue = row[i]!;
+					nodes[parents[i]!]![keys[i]!] = rawValue === null
+						? null
+						: decoder
+						? decoder(rawValue)
+						: rawValue;
 				}
 			}
 

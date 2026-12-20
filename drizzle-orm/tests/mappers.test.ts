@@ -829,6 +829,77 @@ test('Query mapper: never nullify without nullable paths', () => {
 	`);
 });
 
+function nestedSelectionCase() {
+	const qb = db.select({
+		n: users.name,
+		author: { id: users.id, flags: { banned: users.isBanned } },
+		c: posts.content,
+		post: { id: posts.id },
+		z: users.isBanned,
+	} as any).from(users).leftJoin(posts, eq(users.id, posts.authorId));
+	const fields: SelectedFieldsOrdered<AnyColumn> = (<any> qb)._resolveSelection();
+
+	return { fields, paths: resolveNullableObjectPaths(fields, (<any> qb).joinsNotNullableMap) };
+}
+
+test('Query mapper: default mapper makes the nested objects of every row, in the order of the selection', () => {
+	const { fields, paths } = nestedSelectionCase();
+	const rawInput = () => [['First', 1, true, 'hello', 10, false], ['Second', 2, null, null, null, null]];
+	const expected = [
+		{ n: 'First', author: { id: 1, flags: { banned: true } }, c: 'hello', post: { id: 10 }, z: false },
+		{ n: 'Second', author: { id: 2, flags: { banned: null } }, c: null, post: null, z: null },
+	];
+
+	const mapper = makeDefaultQueryMapper<any[]>(fields, paths);
+	const mapped = mapper(rawInput());
+	expect(mapped).toStrictEqual(expected);
+	// `toStrictEqual` doesn't look at the order of keys
+	expect(JSON.stringify(mapped)).toBe(JSON.stringify(expected));
+	expect(JSON.stringify(mapped)).toBe(JSON.stringify(makeJitQueryMapper<any[]>(fields, paths)(rawInput())));
+	expect(mapped[0].author).not.toBe(mapped[1].author);
+	expect(mapped[0].author.flags).not.toBe(mapped[1].author.flags);
+
+	// One mapper maps every result of a prepared query: a later one takes nothing from an earlier one
+	const again = mapper([['Third', 3, false, null, null, true]]);
+	expect(again).toStrictEqual([{
+		n: 'Third',
+		author: { id: 3, flags: { banned: false } },
+		c: null,
+		post: null,
+		z: true,
+	}]);
+	expect(mapped).toStrictEqual(expected);
+});
+
+test('Query mapper: default mapper puts columns of one nested object together wherever they are', () => {
+	const { fields } = nestedSelectionCase();
+	const [n, authorId, banned, c, postId, z] = fields;
+	const mixed = [authorId, postId, n, banned, c, z] as SelectedFieldsOrdered<AnyColumn>;
+
+	const mapped = makeDefaultQueryMapper<any[]>(mixed, undefined)([[1, 10, 'First', true, 'hello', false]]);
+	expect(JSON.stringify(mapped)).toBe(
+		JSON.stringify([{
+			author: { id: 1, flags: { banned: true } },
+			post: { id: 10 },
+			n: 'First',
+			c: 'hello',
+			z: false,
+		}]),
+	);
+});
+
+test('Query mapper: default mapper keeps a nested object in the row when its name is one every object inherits', () => {
+	const qb = db.select({ n: users.name, constructor: { id: users.id }, toString: { id: posts.id } } as any)
+		.from(users).innerJoin(posts, eq(users.id, posts.authorId));
+	const fields: SelectedFieldsOrdered<AnyColumn> = (<any> qb)._resolveSelection();
+
+	const mapped = makeDefaultQueryMapper<any[]>(fields, undefined)([['First', 1, 10]]);
+	expect(JSON.stringify(mapped)).toBe('[{"n":"First","constructor":{"id":1},"toString":{"id":10}}]');
+	// and not in what the name is inherited from
+	expect('id' in Object).toBe(false);
+	expect('id' in Object.prototype.toString).toBe(false);
+});
+
 function assertRelationalMapperBehaviorMatch(
 	config: RelationalQueryMapperConfig,
 	rawInput: unknown[],
