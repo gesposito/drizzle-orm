@@ -1432,9 +1432,15 @@ export interface RelationalQueryMapperConfig {
 	arrayModeRoot?: boolean;
 }
 
-export function makeJitRqbMapper<T = unknown>(
+/** A generated mapper as it comes out of the compiler: the selection to decode with is given to it on every call */
+interface GeneratedRqbMapper {
+	map: (this: { selection: BuildRelationalQueryResult['selection'] }, rows: any[]) => unknown;
+	body: string;
+}
+
+function generateRqbMapper(
 	{ selection, isFirst, parseJson, parseJsonIfString, rootJsonMappers, arrayModeRoot }: RelationalQueryMapperConfig,
-): RelationalRowsMapper<T> {
+): GeneratedRqbMapper {
 	const preFn: string[] = [];
 	const counter = { n: 0 };
 
@@ -1491,15 +1497,136 @@ export function makeJitRqbMapper<T = unknown>(
 	lines.push('\t//# sourceURL=drizzle:jit-relational-query-mapper');
 	const compiled = lines.join('\n');
 
-	return Object.assign(
-		new FnConstructor(
-			'rows',
-			compiled,
-		).bind({
-			selection,
-		}),
-		{ body: `function jitRqbMapper (rows) {\n${compiled}\n}` },
-	) as RelationalRowsMapper<T>;
+	return {
+		map: new FnConstructor('rows', compiled) as GeneratedRqbMapper['map'],
+		body: `function jitRqbMapper (rows) {\n${compiled}\n}`,
+	};
+}
+
+// Memo of generated mappers. A query that isn't prepared asks for a mapper every time it runs, and generating and
+// compiling one costs more than mapping a few rows with it. An engine may also run a function that was just compiled
+// much slower than one it has run before.
+//
+// The source of a mapper is fully determined by the flags it's made with and by, per field of the selection in
+// order, its key and either the selection of its relation, or where its decoder is and which way it decodes, if it
+// has anything to decode, and whether it has a codec and for how many array dimensions. The fields themselves aren't
+// in it: the mapper reads them from `this`. So one mapper serves every selection alike in those.
+//
+// The memo is a trie walked by those values, each kind of them through a map of its own, so that none can be
+// mistaken for another. The fields of a relation come between its own step and a step through `end`.
+interface GeneratedRqbMapperNode {
+	keys?: Map<string, GeneratedRqbMapperNode>;
+	fields?: Map<number, GeneratedRqbMapperNode>;
+	dimensions?: Map<number | undefined, GeneratedRqbMapperNode>;
+	end?: GeneratedRqbMapperNode;
+	mapper?: GeneratedRqbMapper;
+}
+
+// Bound on memoized mappers. Selections are normally a fixed set; dynamically built ones (column lists from user
+// input) could otherwise grow it forever. Past the bound it starts over.
+const MAX_MEMOIZED_RQB_MAPPERS = 2048;
+
+/** A trie per combination of the flags */
+let generatedRqbMappers: (GeneratedRqbMapperNode | undefined)[] = [];
+let generatedRqbMappersCount = 0;
+
+const FROM_JSON = 1;
+const FROM_DRIVER = 2;
+const RELATION_TO_ONE = 11;
+const RELATION_TO_MANY = 12;
+
+/** Which way a mapper decodes with `decoder`: 0 when it has nothing to decode */
+function decodingOf(decoder: DriverValueDecoder<any, any>, useJsonMappers: boolean): number {
+	if (useJsonMappers && (<any> decoder).mapFromJsonValue) return FROM_JSON;
+	return decoder.mapFromDriverValue.isNoop ? 0 : FROM_DRIVER;
+}
+
+/** The place in the memo, from `node` on, of `selection`: everything `makeJitRqbMapperInner` reads has to lead to it */
+function generatedRqbMapperNode(
+	node: GeneratedRqbMapperNode,
+	selection: BuildRelationalQueryResult['selection'],
+	useJsonMappers: boolean,
+): GeneratedRqbMapperNode {
+	for (let idx = 0; idx < selection.length; ++idx) {
+		const item = selection[idx]!;
+
+		let next = (node.keys ??= new Map()).get(item.key);
+		if (next === undefined) node.keys.set(item.key, next = {});
+		node = next;
+
+		if (item.selection) {
+			const relation = item.isArray ? RELATION_TO_MANY : RELATION_TO_ONE;
+			next = (node.fields ??= new Map()).get(relation);
+			if (next === undefined) node.fields.set(relation, next = {});
+
+			node = generatedRqbMapperNode(next, item.selection, true);
+			node = node.end ??= {};
+			continue;
+		}
+
+		let decoding = 0;
+		let decoderPlace = 0;
+		switch (item.fieldType) {
+			case 'Column':
+				decoding = decodingOf(item.field, useJsonMappers);
+				break;
+			case 'SQL':
+				decoderPlace = 1;
+				decoding = decodingOf(item.field.decoder, useJsonMappers);
+				break;
+			case 'SQL.Aliased':
+				decoderPlace = 2;
+				decoding = decodingOf(item.field.sql.decoder, useJsonMappers);
+				break;
+			case 'Subquery':
+				decoderPlace = 3;
+				if (item.subqueryDecoder) decoding = decodingOf(item.subqueryDecoder, useJsonMappers);
+				break;
+			case 'Nested':
+				break;
+			default:
+				decoderPlace = 4;
+				decoding = decodingOf(item.field.getSQL().decoder, useJsonMappers);
+		}
+
+		// 0 when it has nothing to decode: then the source has nothing of its decoder, wherever it is
+		const field = decoding === 0 ? 0 : decoding + decoderPlace * 2;
+		next = (node.fields ??= new Map()).get(field);
+		if (next === undefined) node.fields.set(field, next = {});
+		node = next;
+
+		// Only a field whose codec is called takes this step, which tells it from the others
+		if (decoding !== FROM_JSON && item.codec) {
+			const { arrayDimensions } = item;
+			next = (node.dimensions ??= new Map()).get(arrayDimensions);
+			if (next === undefined) node.dimensions.set(arrayDimensions, next = {});
+			node = next;
+		}
+	}
+
+	return node;
+}
+
+export function makeJitRqbMapper<T = unknown>(config: RelationalQueryMapperConfig): RelationalRowsMapper<T> {
+	const { selection, isFirst, parseJson, parseJsonIfString, rootJsonMappers, arrayModeRoot } = config;
+
+	if (generatedRqbMappersCount >= MAX_MEMOIZED_RQB_MAPPERS) {
+		generatedRqbMappers = [];
+		generatedRqbMappersCount = 0;
+	}
+
+	const useJsonMappers = arrayModeRoot ? false : !!rootJsonMappers;
+	const flags = (isFirst ? 1 : 0) | (parseJson ? 2 : 0) | (parseJsonIfString ? 4 : 0) | (useJsonMappers ? 8 : 0)
+		| (arrayModeRoot ? 16 : 0);
+	const node = generatedRqbMapperNode(generatedRqbMappers[flags] ??= {}, selection, useJsonMappers);
+
+	let generated = node.mapper;
+	if (generated === undefined) {
+		generated = node.mapper = generateRqbMapper(config);
+		generatedRqbMappersCount++;
+	}
+
+	return Object.assign(generated.map.bind({ selection }), { body: generated.body }) as RelationalRowsMapper<T>;
 }
 
 export class RelationsBuilderTable<TTableName extends string = string> {

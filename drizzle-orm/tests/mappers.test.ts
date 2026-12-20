@@ -1287,6 +1287,148 @@ test('RQB array mode: extras', () => {
 	`);
 });
 
+const mirrored = customType<{ data: string; driverData: string }>({
+	dataType: () => 'text',
+	fromDriver: (value) => [...value].reverse().join(''),
+});
+const loud = customType<{ data: string; driverData: string }>({
+	dataType: () => 'text',
+	fromDriver: (value) => value.toUpperCase(),
+});
+const mirrors = pgTable('mirrors_rqb', { id: integer('id').primaryKey(), value: mirrored('value') });
+const louds = pgTable('louds_rqb', { id: integer('id').primaryKey(), value: loud('value') });
+const alikeDb = createDB({ mirrors, louds }, (r) => ({
+	mirrors: { others: r.many.louds({ from: r.mirrors.id, to: r.louds.id }) },
+	louds: { others: r.many.mirrors({ from: r.louds.id, to: r.mirrors.id }) },
+}));
+
+function rqbConfig(
+	selection: RelationalQueryMapperConfig['selection'],
+	flags: Partial<RelationalQueryMapperConfig> = {},
+): RelationalQueryMapperConfig {
+	return {
+		selection,
+		isFirst: false,
+		parseJson: false,
+		parseJsonIfString: false,
+		rootJsonMappers: false,
+		arrayModeRoot: true,
+		...flags,
+	};
+}
+
+test('RQB: jit mapper decodes with the fields of its own query, whatever was mapped before', () => {
+	const mirror = makeJitRqbMapper<any[]>(
+		rqbConfig((<any> alikeDb.query.mirrors.findMany({ with: { others: true } }))._toSQL().query.selection),
+	);
+	const shout = makeJitRqbMapper<any[]>(
+		rqbConfig((<any> alikeDb.query.louds.findMany({ with: { others: true } }))._toSQL().query.selection),
+	);
+	const rows = () => [[1, 'abc', [{ id: 2, value: 'xyz' }]], [3, null, []]];
+
+	// The two selections are alike in everything the source of a mapper is written from
+	expect(shout.body).toBe(mirror.body);
+	expect(mirror(rows())).toStrictEqual([
+		{ id: 1, value: 'cba', others: [{ id: 2, value: 'XYZ' }] },
+		{ id: 3, value: null, others: [] },
+	]);
+	expect(shout(rows())).toStrictEqual([
+		{ id: 1, value: 'ABC', others: [{ id: 2, value: 'zyx' }] },
+		{ id: 3, value: null, others: [] },
+	]);
+	expect(mirror(rows())).toStrictEqual([
+		{ id: 1, value: 'cba', others: [{ id: 2, value: 'XYZ' }] },
+		{ id: 3, value: null, others: [] },
+	]);
+});
+
+test('RQB: jit mappers of selections that differ in one thing are not taken for each other', () => {
+	const selectionOf = (query: any): RelationalQueryMapperConfig['selection'] => query._toSQL().query.selection;
+	const withPost = () => selectionOf(db.query.users.findMany({ with: { post: true } }));
+	const post = { id: 10, authorId: 1, content: 'hello' };
+	const user = { id: 1, name: 'a', createdAt: testDate, isBanned: true };
+	const row = (relation: unknown = post) => [1, 'a', testDateQueryText, true, relation];
+
+	const cases = () => [
+		assertRelationalMapperBehaviorMatch(rqbConfig(withPost()), [row()], [{ ...user, post }]),
+		// one row is asked for
+		assertRelationalMapperBehaviorMatch(rqbConfig(withPost(), { isFirst: true }), [row()], { ...user, post }),
+		// rows are objects
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(withPost(), { arrayModeRoot: false }),
+			[{ id: 1, name: 'a', createdAt: testDateQueryText, isBanned: true, post }],
+			[{ ...user, post }],
+		),
+		// relations come as text, always or sometimes
+		assertRelationalMapperBehaviorMatch(rqbConfig(withPost(), { parseJson: true }), [row(JSON.stringify(post))], [{
+			...user,
+			post,
+		}]),
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(withPost(), { parseJsonIfString: true }),
+			[row(JSON.stringify(post)), row()],
+			[{ ...user, post }, { ...user, post }],
+		),
+		// the relation is to many
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(withPost().map((item) => item.selection ? { ...item, isArray: true } : item)),
+			[row([post, post])],
+			[{ ...user, post: [post, post] }],
+		),
+		// a field has another key
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(withPost().map((item) => item.key === 'name' ? { ...item, key: 'title' } : item)),
+			[row()],
+			[{ id: 1, title: 'a', createdAt: testDate, isBanned: true, post }],
+		),
+		// the last field of the relation comes after it instead
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(
+				withPost().flatMap((item) =>
+					item.selection ? [{ ...item, selection: item.selection.slice(0, -1) }, item.selection.at(-1)!] : [item]
+				),
+			),
+			[[...row({ id: 10, authorId: 1 }), 'hello']],
+			[{ ...user, post: { id: 10, authorId: 1 }, content: 'hello' }],
+		),
+		// fields with a codec, with nothing to decode, with a decoder
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(selectionOf(db.query.users.findMany({ columns: { createdAt: true } }))),
+			[[testDateQueryText]],
+			[{ createdAt: testDate }],
+		),
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(selectionOf(db.query.users.findMany({ columns: {}, extras: { createdAt: sql`now()` } }))),
+			[[testDateQueryText]],
+			[{ createdAt: testDateQueryText }],
+		),
+		assertRelationalMapperBehaviorMatch(
+			rqbConfig(selectionOf(db.query.users.findMany({ columns: {}, extras: { createdAt: sql`1`.mapWith(Number) } }))),
+			[['1']],
+			[{ createdAt: 1 }],
+		),
+	];
+
+	const bodies = cases();
+	expect(new Set(bodies).size).toBe(bodies.length);
+	// and each has its own mapper again when the same queries run once more
+	expect(cases()).toStrictEqual(bodies);
+});
+
+test('RQB: jit mappers stay right after more selections than are kept', () => {
+	const config = (key: string) => rqbConfig([{ key, field: mirrors.value, fieldType: 'Column' }]);
+	const first = () => assertRelationalMapperBehaviorMatch(config('first'), [['ab']], [{ first: 'ba' }]);
+	const body = first();
+
+	for (let i = 0; i < 5000; ++i) {
+		const key = `key${i}`;
+		const mapper = makeJitRqbMapper<any[]>(config(key));
+		if (i % 250 === 0) expect(mapper([['ab']])).toStrictEqual([{ [key]: 'ba' }]);
+	}
+
+	expect(first()).toBe(body);
+});
+
 test('RQB array mode: a nested relation is a json object/array column', () => {
 	const query = db.query.users.findMany({
 		with: {
