@@ -49,6 +49,22 @@ export interface GelDialectConfig {
 	casing?: Casing;
 }
 
+const typingsByPrototype = new WeakMap<object, QueryTypingsValue>();
+
+function typingOf(encoder: DriverValueEncoder<unknown, unknown>): QueryTypingsValue {
+	if (is(encoder, GelJson)) {
+		return 'json';
+	} else if (is(encoder, GelDecimal)) {
+		return 'decimal';
+	} else if (is(encoder, GelTimestamp)) {
+		return 'timestamp';
+	} else if (is(encoder, GelUUID)) {
+		return 'uuid';
+	} else {
+		return 'none';
+	}
+}
+
 export class GelDialect {
 	static readonly [entityKind]: string = 'GelDialect';
 
@@ -591,17 +607,17 @@ export class GelDialect {
 	}
 
 	prepareTyping(encoder: DriverValueEncoder<unknown, unknown>): QueryTypingsValue {
-		if (is(encoder, GelJson)) {
-			return 'json';
-		} else if (is(encoder, GelDecimal)) {
-			return 'decimal';
-		} else if (is(encoder, GelTimestamp)) {
-			return 'timestamp';
-		} else if (is(encoder, GelUUID)) {
-			return 'uuid';
-		} else {
-			return 'none';
+		// This runs for every parameter of a query, and the typing depends only on the class of the encoder, so it is
+		// remembered per prototype
+		const prototype = encoder && typeof encoder === 'object' ? Object.getPrototypeOf(encoder) : null;
+		if (prototype === null) return typingOf(encoder);
+
+		let typing = typingsByPrototype.get(prototype);
+		if (typing === undefined) {
+			typing = typingOf(encoder);
+			typingsByPrototype.set(prototype, typing);
 		}
+		return typing;
 	}
 
 	sqlToQuery(sql: SQL, invokeSource?: 'indexes' | undefined): QueryWithTypings {

@@ -61,6 +61,26 @@ export interface PgDialectConfig {
 	casing?: Casing;
 }
 
+const typingsByPrototype = new WeakMap<object, QueryTypingsValue>();
+
+function typingOf(encoder: DriverValueEncoder<unknown, unknown>): QueryTypingsValue {
+	if (is(encoder, PgJsonb) || is(encoder, PgJson)) {
+		return 'json';
+	} else if (is(encoder, PgNumeric)) {
+		return 'decimal';
+	} else if (is(encoder, PgTime)) {
+		return 'time';
+	} else if (is(encoder, PgTimestamp) || is(encoder, PgTimestampString)) {
+		return 'timestamp';
+	} else if (is(encoder, PgDate) || is(encoder, PgDateString)) {
+		return 'date';
+	} else if (is(encoder, PgUUID)) {
+		return 'uuid';
+	} else {
+		return 'none';
+	}
+}
+
 export class PgDialect {
 	static readonly [entityKind]: string = 'PgDialect';
 
@@ -596,21 +616,17 @@ export class PgDialect {
 	}
 
 	prepareTyping(encoder: DriverValueEncoder<unknown, unknown>): QueryTypingsValue {
-		if (is(encoder, PgJsonb) || is(encoder, PgJson)) {
-			return 'json';
-		} else if (is(encoder, PgNumeric)) {
-			return 'decimal';
-		} else if (is(encoder, PgTime)) {
-			return 'time';
-		} else if (is(encoder, PgTimestamp) || is(encoder, PgTimestampString)) {
-			return 'timestamp';
-		} else if (is(encoder, PgDate) || is(encoder, PgDateString)) {
-			return 'date';
-		} else if (is(encoder, PgUUID)) {
-			return 'uuid';
-		} else {
-			return 'none';
+		// This runs for every parameter of a query, and the typing depends only on the class of the encoder, so it is
+		// remembered per prototype
+		const prototype = encoder && typeof encoder === 'object' ? Object.getPrototypeOf(encoder) : null;
+		if (prototype === null) return typingOf(encoder);
+
+		let typing = typingsByPrototype.get(prototype);
+		if (typing === undefined) {
+			typing = typingOf(encoder);
+			typingsByPrototype.set(prototype, typing);
 		}
+		return typing;
 	}
 
 	sqlToQuery(sql: SQL, invokeSource?: 'indexes' | undefined): QueryWithTypings {
