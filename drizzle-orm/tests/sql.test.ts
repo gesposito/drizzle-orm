@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { aliasedTable } from '~/alias.ts';
 import { CasingCache } from '~/casing.ts';
 import { integer, jsonb, PgDialect, pgEnum, pgSchema, pgTable, QueryBuilder, text } from '~/pg-core/index.ts';
-import { type BuildQueryConfig, Param, sql } from '~/sql/sql.ts';
+import { type BuildQueryConfig, Param, SQL, sql } from '~/sql/sql.ts';
 
 const users = pgTable('users', {
 	id: integer('id').primaryKey(),
@@ -91,6 +91,25 @@ describe('sql rendering', () => {
 				params: [1, 2],
 				typings: ['none', 'none'],
 			});
+	});
+
+	test('objects that wrap an expression', () => {
+		const wrapper = { getSQL: () => sql`${users.id} = ${1}` };
+		const bare = { getSQL: () => sql`${users.id} = ${2}`, shouldOmitSQLParens: () => true };
+		const withoutAlias = new SQL.Aliased(sql`${3}`, undefined as any);
+
+		expect(dialect.sqlToQuery(sql`${wrapper} ${bare} ${withoutAlias} ${[wrapper]}`)).toEqual({
+			sql: '("users"."id" = $1) "users"."id" = $2 ($3) (("users"."id" = $4))',
+			params: [1, 2, 3, 1],
+			typings: ['none', 'none', 'none', 'none'],
+		});
+	});
+
+	test('tables used by an expression', () => {
+		expect(sql`${users} ${users.id} ${auditLog} ${[users]} ${sql`${users}`} ${1} ${'users'}`.usedTables).toEqual([
+			'users',
+			'audit.log',
+		]);
 	});
 
 	test('inlined params', () => {

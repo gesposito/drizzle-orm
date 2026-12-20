@@ -85,6 +85,54 @@ export class StringChunk implements SQLWrapper {
 	}
 }
 
+const enum ChunkKind {
+	Other,
+	StringChunk,
+	Name,
+	SQL,
+	Table,
+	Column,
+	View,
+	Param,
+	Placeholder,
+	Aliased,
+	Subquery,
+}
+
+const chunkKindsByPrototype = new WeakMap<object, ChunkKind>();
+
+function classifyChunk(chunk: object): ChunkKind {
+	if (is(chunk, StringChunk)) return ChunkKind.StringChunk;
+	if (is(chunk, Name)) return ChunkKind.Name;
+	if (is(chunk, SQL)) return ChunkKind.SQL;
+	if (is(chunk, Table)) return ChunkKind.Table;
+	if (is(chunk, Column)) return ChunkKind.Column;
+	if (is(chunk, View)) return ChunkKind.View;
+	if (is(chunk, Param)) return ChunkKind.Param;
+	if (is(chunk, Placeholder)) return ChunkKind.Placeholder;
+	if (is(chunk, SQL.Aliased)) return ChunkKind.Aliased;
+	if (is(chunk, Subquery)) return ChunkKind.Subquery;
+	return ChunkKind.Other;
+}
+
+/**
+ * Tells which kind of chunk an object is. Like the outcome of `is()`, the kind depends only on the prototype of the
+ * object, so it is remembered per prototype: finding it out again takes one lookup instead of a chain of `is()` calls.
+ */
+function chunkKindOf(chunk: object): ChunkKind {
+	const prototype = Object.getPrototypeOf(chunk);
+	if (prototype === null) {
+		return classifyChunk(chunk);
+	}
+
+	let kind = chunkKindsByPrototype.get(prototype);
+	if (kind === undefined) {
+		kind = classifyChunk(chunk);
+		chunkKindsByPrototype.set(prototype, kind);
+	}
+	return kind;
+}
+
 export class SQL<T = unknown> implements SQLWrapper {
 	static readonly [entityKind]: string = 'SQL';
 
@@ -102,13 +150,14 @@ export class SQL<T = unknown> implements SQLWrapper {
 
 	constructor(readonly queryChunks: SQLChunk[]) {
 		for (const chunk of queryChunks) {
-			if (is(chunk, Table)) {
-				const schemaName = chunk[Table.Symbol.Schema];
+			if (typeof chunk === 'object' && chunk !== null && chunkKindOf(chunk) === ChunkKind.Table) {
+				const table = chunk as Table;
+				const schemaName = table[Table.Symbol.Schema];
 
 				this.usedTables.push(
 					schemaName === undefined
-						? chunk[Table.Symbol.Name]
-						: schemaName + '.' + chunk[Table.Symbol.Name],
+						? table[Table.Symbol.Name]
+						: schemaName + '.' + table[Table.Symbol.Name],
 				);
 			}
 		}
@@ -153,116 +202,116 @@ export class SQL<T = unknown> implements SQLWrapper {
 		paramStartIndex: { value: number },
 		inlineParams: boolean,
 	): void {
-		if (is(chunk, StringChunk)) {
-			const value = chunk.value;
-			query.sql += value.length === 1 && typeof value[0] === 'string' ? value[0] : value.join('');
-			return;
-		}
-
-		if (is(chunk, Name)) {
-			query.sql += config.escapeName(chunk.value);
-			return;
-		}
-
 		if (chunk === undefined) {
 			return;
 		}
 
-		if (Array.isArray(chunk)) {
-			let separator = '(';
-			for (const element of chunk) {
-				query.sql += separator;
-				separator = ', ';
-				this.appendChunk(query, element, config, paramStartIndex, inlineParams);
-			}
-			query.sql += separator === '(' ? '()' : ')';
-			return;
-		}
-
-		if (is(chunk, SQL)) {
-			const chunks = chunk.queryChunks;
-			const inlineChunkParams = inlineParams || chunk.shouldInlineParams;
-			for (const chunk_ of chunks) {
-				this.appendChunk(query, chunk_, config, paramStartIndex, inlineChunkParams);
-			}
-			return;
-		}
-
-		if (is(chunk, Table)) {
-			const schemaName = chunk[Table.Symbol.Schema];
-			const tableName = chunk[Table.Symbol.Name];
-			query.sql += schemaName === undefined || chunk[IsAlias]
-				? config.escapeName(tableName)
-				: config.escapeName(schemaName) + '.' + config.escapeName(tableName);
-			return;
-		}
-
-		if (is(chunk, Column)) {
-			const columnName = config.casing.getColumnCasing(chunk);
-			if (config.invokeSource === 'indexes') {
-				query.sql += config.escapeName(columnName);
+		if (typeof chunk === 'object' && chunk !== null) {
+			if (Array.isArray(chunk)) {
+				let separator = '(';
+				for (const element of chunk) {
+					query.sql += separator;
+					separator = ', ';
+					this.appendChunk(query, element, config, paramStartIndex, inlineParams);
+				}
+				query.sql += separator === '(' ? '()' : ')';
 				return;
 			}
 
-			const schemaName = chunk.table[Table.Symbol.Schema];
-			query.sql += chunk.table[IsAlias] || schemaName === undefined
-				? config.escapeName(chunk.table[Table.Symbol.Name]) + '.' + config.escapeName(columnName)
-				: config.escapeName(schemaName) + '.' + config.escapeName(chunk.table[Table.Symbol.Name]) + '.'
-					+ config.escapeName(columnName);
-			return;
-		}
+			switch (chunkKindOf(chunk)) {
+				case ChunkKind.StringChunk: {
+					const value = (chunk as StringChunk).value;
+					query.sql += value.length === 1 && typeof value[0] === 'string' ? value[0] : value.join('');
+					return;
+				}
+				case ChunkKind.Name: {
+					query.sql += config.escapeName((chunk as Name).value);
+					return;
+				}
+				case ChunkKind.SQL: {
+					const inlineChunkParams = inlineParams || (chunk as SQL).shouldInlineParams;
+					for (const nestedChunk of (chunk as SQL).queryChunks) {
+						this.appendChunk(query, nestedChunk, config, paramStartIndex, inlineChunkParams);
+					}
+					return;
+				}
+				case ChunkKind.Table: {
+					const table = chunk as Table;
+					const schemaName = table[Table.Symbol.Schema];
+					const tableName = table[Table.Symbol.Name];
+					query.sql += schemaName === undefined || table[IsAlias]
+						? config.escapeName(tableName)
+						: config.escapeName(schemaName) + '.' + config.escapeName(tableName);
+					return;
+				}
+				case ChunkKind.Column: {
+					const column = chunk as Column;
+					const columnName = config.casing.getColumnCasing(column);
+					if (config.invokeSource === 'indexes') {
+						query.sql += config.escapeName(columnName);
+						return;
+					}
 
-		if (is(chunk, View)) {
-			const schemaName = chunk[ViewBaseConfig].schema;
-			const viewName = chunk[ViewBaseConfig].name;
-			query.sql += schemaName === undefined || chunk[ViewBaseConfig].isAlias
-				? config.escapeName(viewName)
-				: config.escapeName(schemaName) + '.' + config.escapeName(viewName);
-			return;
-		}
+					const schemaName = column.table[Table.Symbol.Schema];
+					query.sql += column.table[IsAlias] || schemaName === undefined
+						? config.escapeName(column.table[Table.Symbol.Name]) + '.' + config.escapeName(columnName)
+						: config.escapeName(schemaName) + '.' + config.escapeName(column.table[Table.Symbol.Name]) + '.'
+							+ config.escapeName(columnName);
+					return;
+				}
+				case ChunkKind.View: {
+					const view = (chunk as View)[ViewBaseConfig];
+					query.sql += view.schema === undefined || view.isAlias
+						? config.escapeName(view.name)
+						: config.escapeName(view.schema) + '.' + config.escapeName(view.name);
+					return;
+				}
+				case ChunkKind.Param: {
+					const param = chunk as Param;
+					if (is(param.value, Placeholder)) {
+						this.appendParam(query, param, 'none', config, paramStartIndex);
+						return;
+					}
 
-		if (is(chunk, Param)) {
-			if (is(chunk.value, Placeholder)) {
-				this.appendParam(query, chunk, 'none', config, paramStartIndex);
-				return;
+					const mappedValue = param.value === null ? null : param.encoder.mapToDriverValue(param.value);
+
+					if (is(mappedValue, SQL)) {
+						this.appendChunk(query, mappedValue, config, paramStartIndex, inlineParams);
+						return;
+					}
+
+					if (inlineParams) {
+						query.sql += this.mapInlineParam(mappedValue, config);
+						return;
+					}
+
+					const typing = config.prepareTyping ? config.prepareTyping(param.encoder) : 'none';
+					this.appendParam(query, mappedValue, typing, config, paramStartIndex);
+					return;
+				}
+				case ChunkKind.Placeholder: {
+					this.appendParam(query, chunk, 'none', config, paramStartIndex);
+					return;
+				}
+				case ChunkKind.Aliased: {
+					if ((chunk as SQL.Aliased).fieldAlias !== undefined) {
+						query.sql += config.escapeName((chunk as SQL.Aliased).fieldAlias);
+						return;
+					}
+					break;
+				}
+				case ChunkKind.Subquery: {
+					const subquery = (chunk as Subquery)._;
+					if (subquery.isWith) {
+						query.sql += config.escapeName(subquery.alias);
+						return;
+					}
+					query.sql += '(';
+					this.appendChunk(query, subquery.sql, config, paramStartIndex, inlineParams);
+					query.sql += ') ' + config.escapeName(subquery.alias);
+					return;
+				}
 			}
-
-			const mappedValue = chunk.value === null ? null : chunk.encoder.mapToDriverValue(chunk.value);
-
-			if (is(mappedValue, SQL)) {
-				this.appendChunk(query, mappedValue, config, paramStartIndex, inlineParams);
-				return;
-			}
-
-			if (inlineParams) {
-				query.sql += this.mapInlineParam(mappedValue, config);
-				return;
-			}
-
-			const typing = config.prepareTyping ? config.prepareTyping(chunk.encoder) : 'none';
-			this.appendParam(query, mappedValue, typing, config, paramStartIndex);
-			return;
-		}
-
-		if (is(chunk, Placeholder)) {
-			this.appendParam(query, chunk, 'none', config, paramStartIndex);
-			return;
-		}
-
-		if (is(chunk, SQL.Aliased) && chunk.fieldAlias !== undefined) {
-			query.sql += config.escapeName(chunk.fieldAlias);
-			return;
-		}
-
-		if (is(chunk, Subquery)) {
-			if (chunk._.isWith) {
-				query.sql += config.escapeName(chunk._.alias);
-				return;
-			}
-			query.sql += '(';
-			this.appendChunk(query, chunk._.sql, config, paramStartIndex, inlineParams);
-			query.sql += ') ' + config.escapeName(chunk._.alias);
-			return;
 		}
 
 		if (isPgEnum(chunk)) {
