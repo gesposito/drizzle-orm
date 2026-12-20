@@ -184,11 +184,109 @@ export interface RowsMapper<TResult = Record<string, unknown>[]> {
 	body?: string;
 }
 
+/** A generated mapper as it comes out of the compiler: the columns to decode with are given to it on every call */
+interface GeneratedQueryMapper {
+	map: (this: { columns: SelectedFieldsOrdered<AnyColumn> }, rows: unknown[][]) => unknown;
+	body: string;
+}
+
+// Memo of generated mappers. A query that isn't prepared asks for a mapper every time it runs, and generating and
+// compiling one costs more than mapping a few rows with it. An engine may also run a function that was just compiled
+// much slower than one it has run before.
+//
+// The source of a mapper is fully determined by, per column in order, its path, where its decoder is if it has
+// anything to decode, whether it has a codec and for how many array dimensions, plus the nullable paths. The columns
+// themselves aren't in it: the mapper reads them from `this`. So one mapper serves every selection alike in those.
+//
+// The memo is a trie walked by those values, each kind of them through a map of its own, so that none can be
+// mistaken for another.
+interface GeneratedQueryMapperNode {
+	segments?: Map<string, GeneratedQueryMapperNode>;
+	decoders?: Map<number, GeneratedQueryMapperNode>;
+	dimensions?: Map<number | undefined, GeneratedQueryMapperNode>;
+	nullable?: Map<string, GeneratedQueryMapperNode>;
+	mapper?: GeneratedQueryMapper;
+}
+
+// Bound on memoized mappers. Selections are normally a fixed set; dynamically built ones (column lists from user
+// input) could otherwise grow it forever. Past the bound it starts over.
+const MAX_MEMOIZED_QUERY_MAPPERS = 2048;
+
+let generatedQueryMappers: GeneratedQueryMapperNode = {};
+let generatedQueryMappersCount = 0;
+
+/** The place in the memo of the mapper for `columns`: everything `makeJitQueryMapperInner` reads has to lead to it */
+function generatedQueryMapperNode(
+	columns: SelectedFieldsOrdered<AnyColumn>,
+	nullableObjectPaths: string[] | undefined,
+): GeneratedQueryMapperNode {
+	if (generatedQueryMappersCount >= MAX_MEMOIZED_QUERY_MAPPERS) {
+		generatedQueryMappers = {};
+		generatedQueryMappersCount = 0;
+	}
+
+	let node = generatedQueryMappers;
+	for (let idx = 0; idx < columns.length; ++idx) {
+		const column = columns[idx]!;
+		const { path, codec } = column;
+
+		for (let p = 0; p < path.length; ++p) {
+			const segment = path[p]!;
+			let next = (node.segments ??= new Map()).get(segment);
+			if (next === undefined) node.segments.set(segment, next = {});
+			node = next;
+		}
+
+		// Where the decoder is, or 0 when it has nothing to decode: then the source has nothing of it
+		let decoder: number;
+		switch (column.fieldType) {
+			case 'Column':
+				decoder = column.field.mapFromDriverValue.isNoop ? 0 : 1;
+				break;
+			case 'SQL':
+				decoder = column.field.decoder.mapFromDriverValue.isNoop ? 0 : 2;
+				break;
+			case 'Subquery':
+				decoder = column.field._.sql.decoder.mapFromDriverValue.isNoop ? 0 : 3;
+				break;
+			default:
+				decoder = column.field.sql.decoder.mapFromDriverValue.isNoop ? 0 : 4;
+		}
+
+		let next = (node.decoders ??= new Map()).get(decoder);
+		if (next === undefined) node.decoders.set(decoder, next = {});
+		node = next;
+
+		// Only a column with a codec takes this step, which tells it from one without
+		if (codec) {
+			const { arrayDimensions } = column;
+			let next = (node.dimensions ??= new Map()).get(arrayDimensions);
+			if (next === undefined) node.dimensions.set(arrayDimensions, next = {});
+			node = next;
+		}
+	}
+
+	if (nullableObjectPaths) {
+		for (let i = 0; i < nullableObjectPaths.length; ++i) {
+			const key = nullableObjectPaths[i]!;
+			let next = (node.nullable ??= new Map()).get(key);
+			if (next === undefined) node.nullable.set(key, next = {});
+			node = next;
+		}
+	}
+
+	return node;
+}
+
 export function makeJitQueryMapper<TResult>(
 	columns: SelectedFieldsOrdered<AnyColumn>,
 	nullableObjectPaths: string[] | undefined,
 ): RowsMapper<TResult> {
-	const internals = `\t"use strict";
+	const node = generatedQueryMapperNode(columns, nullableObjectPaths);
+
+	let generated = node.mapper;
+	if (generated === undefined) {
+		const internals = `\t"use strict";
 	const { columns } = this;
 	const { length } = rows;
 	const mapped = new Array(length);
@@ -196,17 +294,14 @@ export function makeJitQueryMapper<TResult>(
 	return mapped;
 	//# sourceURL=drizzle:jit-query-mapper`;
 
-	const fn = Object.assign(
-		new FnConstructor(
-			'rows',
-			internals,
-		).bind({
-			columns,
-		}),
-		{ body: `function jitQueryMapper (rows) {\n${internals}\n}` },
-	) as RowsMapper<TResult>;
+		generated = node.mapper = {
+			map: new FnConstructor('rows', internals) as GeneratedQueryMapper['map'],
+			body: `function jitQueryMapper (rows) {\n${internals}\n}`,
+		};
+		generatedQueryMappersCount++;
+	}
 
-	return fn;
+	return Object.assign(generated.map.bind({ columns }), { body: generated.body }) as RowsMapper<TResult>;
 }
 
 /** @internal */

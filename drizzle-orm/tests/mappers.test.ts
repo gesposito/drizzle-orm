@@ -802,6 +802,108 @@ test('Query mapper: joined subquery nullifies', () => {
 	`);
 });
 
+const reversed = customType<{ data: string; driverData: string }>({
+	dataType: () => 'text',
+	fromDriver: (value) => [...value].reverse().join(''),
+});
+const shouted = customType<{ data: string; driverData: string }>({
+	dataType: () => 'text',
+	fromDriver: (value) => value.toUpperCase(),
+});
+const reversing = pgTable('reversing_m', (t) => ({
+	id: t.integer('id'),
+	value: reversed('value'),
+	dates: t.timestamp('dates', { withTimezone: true, mode: 'date' }).array(),
+}));
+const shouting = pgTable('shouting_m', (t) => ({
+	id: t.integer('id'),
+	value: shouted('value'),
+	dates: t.timestamp('dates', { withTimezone: true, mode: 'date' }).array(),
+}));
+
+test('Query mapper: jit mapper decodes with the columns of its own query, whatever was mapped before', () => {
+	const fieldsOf = (qb: any): SelectedFieldsOrdered<AnyColumn> => qb._resolveSelection();
+	const reverse = makeJitQueryMapper<any[]>(fieldsOf(db.select().from(reversing)), undefined);
+	const shout = makeJitQueryMapper<any[]>(fieldsOf(db.select().from(shouting)), undefined);
+
+	// The two selections are alike in everything the source of a mapper is written from
+	expect(shout.body).toBe(reverse.body);
+	expect(reverse([[1, 'abc', null]])).toStrictEqual([{ id: 1, value: 'cba', dates: null }]);
+	expect(shout([[1, 'abc', null]])).toStrictEqual([{ id: 1, value: 'ABC', dates: null }]);
+	expect(reverse([[2, 'xyz', `{"${testDateText}"}`], [3, null, null]])).toStrictEqual([
+		{ id: 2, value: 'zyx', dates: [testDate] },
+		{ id: 3, value: null, dates: null },
+	]);
+});
+
+test('Query mapper: jit mappers of selections that differ in one thing are not taken for each other', () => {
+	const lowered = () => sql<string>`lower(${reversing.value})`.mapWith(reversing.value);
+	const byPost = () => ({ v: { content: posts.content } });
+	const cases = () => [
+		// nothing to decode
+		selectCase(db.select({ v: reversing.id }).from(reversing), { rawInput: [[1]], expectedOutput: [{ v: 1 }] }),
+		// a decoder: of a column, of SQL, of aliased SQL, of a subquery
+		selectCase(db.select({ v: reversing.value }).from(reversing), {
+			rawInput: [['ab']],
+			expectedOutput: [{ v: 'ba' }],
+		}),
+		selectCase(db.select({ v: lowered() }).from(reversing), { rawInput: [['ab']], expectedOutput: [{ v: 'ba' }] }),
+		selectCase(db.select({ v: lowered().as('v') }).from(reversing), {
+			rawInput: [['ab']],
+			expectedOutput: [{ v: 'ba' }],
+		}),
+		selectCase(db.select({ v: db.select({ value: reversing.value }).from(reversing).as('v') } as any).from(users), {
+			rawInput: [['ab']],
+			expectedOutput: [{ v: 'ba' }],
+		}),
+		// a codec, and one for an array
+		selectCase(db.select({ v: users.createdAt }).from(users), {
+			rawInput: [[testDateText]],
+			expectedOutput: [{ v: testDate }],
+		}),
+		selectCase(db.select({ v: reversing.dates }).from(reversing), {
+			rawInput: [[`{"${testDateText}"}`]],
+			expectedOutput: [{ v: [testDate] }],
+		}),
+		// another key, a nested one, a nested one that a join can leave empty
+		selectCase(db.select({ w: reversing.id }).from(reversing), { rawInput: [[1]], expectedOutput: [{ w: 1 }] }),
+		selectCase(db.select({ v: { w: reversing.id } }).from(reversing), {
+			rawInput: [[1]],
+			expectedOutput: [{ v: { w: 1 } }],
+		}),
+		selectCase(db.select(byPost()).from(users).innerJoin(posts, eq(users.id, posts.authorId)), {
+			rawInput: [[null]],
+			expectedOutput: [{ v: { content: null } }],
+		}),
+		selectCase(db.select(byPost()).from(users).leftJoin(posts, eq(users.id, posts.authorId)), {
+			rawInput: [[null]],
+			expectedOutput: [{ v: null }],
+		}),
+	];
+
+	const bodies = cases();
+	expect(new Set(bodies).size).toBe(bodies.length);
+	// and each has its own mapper again when the same queries run once more
+	expect(cases()).toStrictEqual(bodies);
+});
+
+test('Query mapper: jit mappers stay right after more selections than are kept', () => {
+	const first = () =>
+		selectCase(db.select({ first: reversing.value }).from(reversing), {
+			rawInput: [['ab']],
+			expectedOutput: [{ first: 'ba' }],
+		});
+	const body = first();
+
+	for (let i = 0; i < 5000; ++i) {
+		const key = `key${i}`;
+		const mapper = makeJitQueryMapper<any[]>([{ path: [key], field: reversing.value, fieldType: 'Column' }], undefined);
+		if (i % 250 === 0) expect(mapper([['ab']])).toStrictEqual([{ [key]: 'ba' }]);
+	}
+
+	expect(first()).toBe(body);
+});
+
 test('Query mapper: never nullify without nullable paths', () => {
 	const qb = db.select({ p: { id: posts.id, content: posts.content } })
 		.from(users).leftJoin(posts, eq(users.id, posts.authorId));
