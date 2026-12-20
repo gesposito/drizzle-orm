@@ -6,10 +6,84 @@ import type { Logger } from './logger.ts';
 import type { SelectedFieldsOrdered } from './operations.ts';
 import type { TableLike } from './query-builders/select.types.ts';
 import { Param, SQL, View } from './sql/sql.ts';
-import type { DriverValueDecoder } from './sql/sql.ts';
 import { Subquery } from './subquery.ts';
 import { getTableName, Table } from './table.ts';
 import { ViewBaseConfig } from './view-common.ts';
+
+const enum FieldKind {
+	/** A column that returns the value of the driver as it is */
+	PlainColumn,
+	Column,
+	SQL,
+	Subquery,
+	AliasedSQL,
+}
+
+interface RowMappingStep {
+	kind: FieldKind;
+	field: SelectedFieldsOrdered<AnyColumn>[number]['field'];
+	/** Key of the value in the object that holds it */
+	key: string;
+	/** Path of the object that holds the value, empty for the result itself */
+	parentPath: string[];
+	/** Steps with the same number put their value in the same object */
+	parent: number;
+	/**
+	 * Set on the column that decides whether the object it belongs to is replaced with `null`, which happens when the
+	 * value of that column is `null` and the table of this name was joined in a way that may yield no row
+	 */
+	nullifyTable: string | undefined;
+}
+
+const rowMappingSteps = new WeakMap<SelectedFieldsOrdered<AnyColumn>, RowMappingStep[]>();
+
+function buildRowMappingSteps(columns: SelectedFieldsOrdered<AnyColumn>): RowMappingStep[] {
+	const parents = new Map<string, number>([['[]', 0]]);
+	// Nested object key -> the step of its first column, for as long as all columns in the nested object are from the
+	// same table
+	const nullifySteps = new Map<string, RowMappingStep | false>();
+
+	return columns.map(({ path, field }) => {
+		const parentPath = path.slice(0, -1);
+		const parentKey = JSON.stringify(parentPath);
+		let parent = parents.get(parentKey);
+		if (parent === undefined) {
+			parent = parents.size;
+			parents.set(parentKey, parent);
+		}
+
+		const step: RowMappingStep = {
+			kind: is(field, Column)
+				? (field.mapFromDriverValue === Column.prototype.mapFromDriverValue ? FieldKind.PlainColumn : FieldKind.Column)
+				: is(field, SQL)
+				? FieldKind.SQL
+				: is(field, Subquery)
+				? FieldKind.Subquery
+				: FieldKind.AliasedSQL,
+			field,
+			key: path.at(-1)!,
+			parentPath,
+			parent,
+			nullifyTable: undefined,
+		};
+
+		// Keys that every object inherits have never been nullified
+		if (is(field, Column) && path.length === 2 && !(path[0]! in Object.prototype)) {
+			const objectName = path[0]!;
+			const tableName = getTableName(field.table);
+			const nullifyStep = nullifySteps.get(objectName);
+			if (nullifyStep === undefined) {
+				step.nullifyTable = tableName;
+				nullifySteps.set(objectName, step);
+			} else if (nullifyStep !== false && nullifyStep.nullifyTable !== tableName) {
+				nullifyStep.nullifyTable = undefined;
+				nullifySteps.set(objectName, false);
+			}
+		}
+
+		return step;
+	});
+}
 
 /** @internal */
 export function mapResultRow<TResult>(
@@ -17,55 +91,76 @@ export function mapResultRow<TResult>(
 	row: unknown[],
 	joinsNotNullableMap: Record<string, boolean> | undefined,
 ): TResult {
-	// Key -> nested object key, value -> table name if all fields in the nested object are from the same table, false otherwise
-	const nullifyMap: Record<string, string | false> = {};
+	// What to do with each value depends only on the selected fields, so it is worked out once and not for every row
+	let steps = rowMappingSteps.get(columns);
+	if (steps === undefined) {
+		steps = buildRowMappingSteps(columns);
+		rowMappingSteps.set(columns, steps);
+	}
 
-	const result = columns.reduce<Record<string, any>>(
-		(result, { path, field }, columnIndex) => {
-			let decoder: DriverValueDecoder<unknown, unknown>;
-			if (is(field, Column)) {
-				decoder = field;
-			} else if (is(field, SQL)) {
-				decoder = field.decoder;
-			} else if (is(field, Subquery)) {
-				decoder = field._.sql.decoder;
-			} else {
-				decoder = field.sql.decoder;
+	const result: Record<string, any> = {};
+	let node = result;
+	let parent = 0;
+	let nullified: string[] | undefined;
+
+	let columnIndex = 0;
+	for (const step of steps) {
+		if (step.parent !== parent) {
+			node = result;
+			for (const pathChunk of step.parentPath) {
+				if (!(pathChunk in node)) {
+					node[pathChunk] = {};
+				}
+				node = node[pathChunk];
 			}
-			let node = result;
-			for (const [pathChunkIndex, pathChunk] of path.entries()) {
-				if (pathChunkIndex < path.length - 1) {
-					if (!(pathChunk in node)) {
-						node[pathChunk] = {};
-					}
-					node = node[pathChunk];
-				} else {
-					const rawValue = row[columnIndex]!;
-					const value = node[pathChunk] = rawValue === null ? null : decoder.mapFromDriverValue(rawValue);
+			parent = step.parent;
+		}
 
-					if (joinsNotNullableMap && is(field, Column) && path.length === 2) {
-						const objectName = path[0]!;
-						if (!(objectName in nullifyMap)) {
-							nullifyMap[objectName] = value === null ? getTableName(field.table) : false;
-						} else if (
-							typeof nullifyMap[objectName] === 'string' && nullifyMap[objectName] !== getTableName(field.table)
-						) {
-							nullifyMap[objectName] = false;
-						}
-					}
+		const rawValue = row[columnIndex++]!;
+		let value: unknown;
+		if (rawValue === null) {
+			value = null;
+		} else {
+			switch (step.kind) {
+				case FieldKind.PlainColumn: {
+					value = rawValue;
+					break;
+				}
+				case FieldKind.Column: {
+					value = (step.field as AnyColumn).mapFromDriverValue(rawValue);
+					break;
+				}
+				case FieldKind.SQL: {
+					value = (step.field as SQL).decoder.mapFromDriverValue(rawValue);
+					break;
+				}
+				case FieldKind.Subquery: {
+					value = (step.field as Subquery)._.sql.decoder.mapFromDriverValue(rawValue);
+					break;
+				}
+				case FieldKind.AliasedSQL: {
+					value = (step.field as SQL.Aliased).sql.decoder.mapFromDriverValue(rawValue);
+					break;
 				}
 			}
-			return result;
-		},
-		{},
-	);
+		}
+		node[step.key] = value;
 
-	// Nullify all nested objects from nullifyMap that are nullable
-	if (joinsNotNullableMap && Object.keys(nullifyMap).length > 0) {
-		for (const [objectName, tableName] of Object.entries(nullifyMap)) {
-			if (typeof tableName === 'string' && !joinsNotNullableMap[tableName]) {
-				result[objectName] = null;
+		if (
+			value === null && step.nullifyTable !== undefined && joinsNotNullableMap
+			&& !joinsNotNullableMap[step.nullifyTable]
+		) {
+			if (nullified === undefined) {
+				nullified = [];
 			}
+			nullified.push(step.parentPath[0]!);
+		}
+	}
+
+	// Nullify all nested objects that are nullable
+	if (nullified !== undefined) {
+		for (const objectName of nullified) {
+			result[objectName] = null;
 		}
 	}
 
