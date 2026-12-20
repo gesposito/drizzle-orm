@@ -47,6 +47,7 @@ import {
 	SQL,
 	sql,
 	type SQLChunk,
+	StringChunk,
 } from '~/sql/sql.ts';
 import { Subquery } from '~/subquery.ts';
 import { getTableName, getTableUniqueName, Table } from '~/table.ts';
@@ -212,68 +213,68 @@ export class PgDialect {
 		fields: SelectedFieldsOrdered,
 		{ isSingleTable = false }: { isSingleTable?: boolean } = {},
 	): SQL {
-		const columnsLen = fields.length;
+		const lastIndex = fields.length - 1;
+		const separator = new StringChunk(', ');
+		const chunks: SQLChunk[] = [];
 
-		const chunks = fields
-			.flatMap(({ field }, i) => {
-				const chunk: SQLChunk[] = [];
+		let index = 0;
+		for (const { field } of fields) {
+			// Most fields are columns, and a column is none of the other kinds, so they are looked for first
+			if (is(field, Column)) {
+				if (isSingleTable) {
+					chunks.push(sql.identifier(this.casing.getColumnCasing(field)));
+				} else {
+					chunks.push(field);
+				}
+			} else if (is(field, SQL.Aliased) && field.isSelectionField) {
+				chunks.push(sql.identifier(field.fieldAlias));
+			} else if (is(field, SQL.Aliased) || is(field, SQL)) {
+				const query = is(field, SQL.Aliased) ? field.sql : field;
 
-				if (is(field, SQL.Aliased) && field.isSelectionField) {
-					chunk.push(sql.identifier(field.fieldAlias));
-				} else if (is(field, SQL.Aliased) || is(field, SQL)) {
-					const query = is(field, SQL.Aliased) ? field.sql : field;
-
-					if (isSingleTable) {
-						chunk.push(
-							new SQL(
-								query.queryChunks.map((c) => {
-									if (is(c, PgColumn)) {
-										return sql.identifier(this.casing.getColumnCasing(c));
-									}
-									return c;
-								}),
-							),
-						);
-					} else {
-						chunk.push(query);
-					}
-
-					if (is(field, SQL.Aliased)) {
-						chunk.push(sql` as ${sql.identifier(field.fieldAlias)}`);
-					}
-				} else if (is(field, Column)) {
-					if (isSingleTable) {
-						chunk.push(sql.identifier(this.casing.getColumnCasing(field)));
-					} else {
-						chunk.push(field);
-					}
-				} else if (is(field, Subquery)) {
-					const entries = Object.entries(field._.selectedFields) as [string, SQL.Aliased | Column | SQL][];
-
-					if (entries.length === 1) {
-						const entry = entries[0]![1];
-
-						const fieldDecoder = is(entry, SQL)
-							? entry.decoder
-							: is(entry, Column)
-							? { mapFromDriverValue: (v: any) => entry.mapFromDriverValue(v) }
-							: entry.sql.decoder;
-
-						if (fieldDecoder) {
-							field._.sql.decoder = fieldDecoder;
-						}
-					}
-					chunk.push(field);
+				if (isSingleTable) {
+					chunks.push(
+						new SQL(
+							query.queryChunks.map((c) => {
+								if (is(c, PgColumn)) {
+									return sql.identifier(this.casing.getColumnCasing(c));
+								}
+								return c;
+							}),
+						),
+					);
+				} else {
+					chunks.push(query);
 				}
 
-				if (i < columnsLen - 1) {
-					chunk.push(sql`, `);
+				if (is(field, SQL.Aliased)) {
+					chunks.push(sql` as ${sql.identifier(field.fieldAlias)}`);
 				}
+			} else if (is(field, Subquery)) {
+				const entries = Object.entries(field._.selectedFields) as [string, SQL.Aliased | Column | SQL][];
 
-				return chunk;
-			});
+				if (entries.length === 1) {
+					const entry = entries[0]![1];
 
-		return sql.join(chunks);
+					const fieldDecoder = is(entry, SQL)
+						? entry.decoder
+						: is(entry, Column)
+						? { mapFromDriverValue: (v: any) => entry.mapFromDriverValue(v) }
+						: entry.sql.decoder;
+
+					if (fieldDecoder) {
+						field._.sql.decoder = fieldDecoder;
+					}
+				}
+				chunks.push(field);
+			}
+
+			if (index < lastIndex) {
+				chunks.push(separator);
+			}
+			index++;
+		}
+
+		return new SQL(chunks);
 	}
 
 	private buildJoins(joins: PgSelectJoinConfig[] | undefined): SQL | undefined {
@@ -357,17 +358,23 @@ export class PgDialect {
 		}: PgSelectConfig,
 	): SQL {
 		const fieldsList = fieldsFlat ?? orderSelectedFields<PgColumn>(fields);
+		// The name of what is selected from is the same for every field, so it is worked out for the first column only
+		let sourceName: string | undefined;
+		let isSourceNameKnown = false;
 		for (const f of fieldsList) {
+			if (!is(f.field, Column)) continue;
+			if (!isSourceNameKnown) {
+				sourceName = is(table, Subquery)
+					? table._.alias
+					: is(table, PgViewBase)
+					? table[ViewBaseConfig].name
+					: is(table, SQL)
+					? undefined
+					: getTableName(table);
+				isSourceNameKnown = true;
+			}
 			if (
-				is(f.field, Column)
-				&& getTableName(f.field.table)
-					!== (is(table, Subquery)
-						? table._.alias
-						: is(table, PgViewBase)
-						? table[ViewBaseConfig].name
-						: is(table, SQL)
-						? undefined
-						: getTableName(table))
+				getTableName(f.field.table) !== sourceName
 				&& !((table) =>
 					joins?.some(({ alias }) =>
 						alias === (table[Table.Symbol.IsAlias] ? getTableName(table) : table[Table.Symbol.BaseName])

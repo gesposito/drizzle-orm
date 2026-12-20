@@ -18,7 +18,7 @@ import {
 } from '~/relations.ts';
 import { and, eq } from '~/sql/expressions/index.ts';
 import type { Name, Placeholder, QueryWithTypings, SQLChunk } from '~/sql/sql.ts';
-import { Param, SQL, sql, View } from '~/sql/sql.ts';
+import { Param, SQL, sql, StringChunk, View } from '~/sql/sql.ts';
 import { Subquery } from '~/subquery.ts';
 import { getTableName, getTableUniqueName, Table } from '~/table.ts';
 import { type Casing, orderSelectedFields, type UpdateSet } from '~/utils.ts';
@@ -215,18 +215,26 @@ export class SingleStoreDialect {
 		fields: SelectedFieldsOrdered,
 		{ isSingleTable = false }: { isSingleTable?: boolean } = {},
 	): SQL {
-		const columnsLen = fields.length;
+		const lastIndex = fields.length - 1;
+		const separator = new StringChunk(', ');
+		const chunks: SQLChunk[] = [];
 
-		const chunks = fields.flatMap(({ field }, i) => {
-			const chunk: SQLChunk[] = [];
-
-			if (is(field, SQL.Aliased) && field.isSelectionField) {
-				chunk.push(sql.identifier(field.fieldAlias));
+		let index = 0;
+		for (const { field } of fields) {
+			// Most fields are columns, and a column is none of the other kinds, so they are looked for first
+			if (is(field, Column)) {
+				if (isSingleTable) {
+					chunks.push(sql.identifier(this.casing.getColumnCasing(field)));
+				} else {
+					chunks.push(field);
+				}
+			} else if (is(field, SQL.Aliased) && field.isSelectionField) {
+				chunks.push(sql.identifier(field.fieldAlias));
 			} else if (is(field, SQL.Aliased) || is(field, SQL)) {
 				const query = is(field, SQL.Aliased) ? field.sql : field;
 
 				if (isSingleTable) {
-					chunk.push(
+					chunks.push(
 						new SQL(
 							query.queryChunks.map((c) => {
 								if (is(c, SingleStoreColumn)) {
@@ -237,17 +245,11 @@ export class SingleStoreDialect {
 						),
 					);
 				} else {
-					chunk.push(query);
+					chunks.push(query);
 				}
 
 				if (is(field, SQL.Aliased)) {
-					chunk.push(sql` as ${sql.identifier(field.fieldAlias)}`);
-				}
-			} else if (is(field, Column)) {
-				if (isSingleTable) {
-					chunk.push(sql.identifier(this.casing.getColumnCasing(field)));
-				} else {
-					chunk.push(field);
+					chunks.push(sql` as ${sql.identifier(field.fieldAlias)}`);
 				}
 			} else if (is(field, Subquery)) {
 				const entries = Object.entries(field._.selectedFields) as [
@@ -268,17 +270,16 @@ export class SingleStoreDialect {
 						field._.sql.decoder = fieldDecoder;
 					}
 				}
-				chunk.push(field);
+				chunks.push(field);
 			}
 
-			if (i < columnsLen - 1) {
-				chunk.push(sql`, `);
+			if (index < lastIndex) {
+				chunks.push(separator);
 			}
+			index++;
+		}
 
-			return chunk;
-		});
-
-		return sql.join(chunks);
+		return new SQL(chunks);
 	}
 
 	private buildLimit(limit: number | Placeholder | undefined): SQL | undefined {
@@ -313,17 +314,23 @@ export class SingleStoreDialect {
 		setOperators,
 	}: SingleStoreSelectConfig): SQL {
 		const fieldsList = fieldsFlat ?? orderSelectedFields<SingleStoreColumn>(fields);
+		// The name of what is selected from is the same for every field, so it is worked out for the first column only
+		let sourceName: string | undefined;
+		let isSourceNameKnown = false;
 		for (const f of fieldsList) {
-			if (
-				is(f.field, Column)
-				&& getTableName(f.field.table)
-					!== (is(table, Subquery)
-						? table._.alias
-						/* : is(table, SingleStoreViewBase)
+			if (!is(f.field, Column)) continue;
+			if (!isSourceNameKnown) {
+				sourceName = is(table, Subquery)
+					? table._.alias
+					/* : is(table, SingleStoreViewBase)
 						? table[ViewBaseConfig].name */
-						: is(table, SQL)
-						? undefined
-						: getTableName(table))
+					: is(table, SQL)
+					? undefined
+					: getTableName(table);
+				isSourceNameKnown = true;
+			}
+			if (
+				getTableName(f.field.table) !== sourceName
 				&& !((table) =>
 					joins?.some(
 						({ alias }) =>

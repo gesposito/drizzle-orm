@@ -19,7 +19,7 @@ import {
 } from '~/relations.ts';
 import type { Name, Placeholder } from '~/sql/index.ts';
 import { and, eq } from '~/sql/index.ts';
-import { Param, type QueryWithTypings, SQL, sql, type SQLChunk } from '~/sql/sql.ts';
+import { Param, type QueryWithTypings, SQL, sql, type SQLChunk, StringChunk } from '~/sql/sql.ts';
 import { SQLiteColumn } from '~/sqlite-core/columns/index.ts';
 import type {
 	AnySQLiteSelectQueryBuilder,
@@ -179,18 +179,41 @@ export abstract class SQLiteDialect {
 		fields: SelectedFieldsOrdered,
 		{ isSingleTable = false }: { isSingleTable?: boolean } = {},
 	): SQL {
-		const columnsLen = fields.length;
+		const lastIndex = fields.length - 1;
+		const separator = new StringChunk(', ');
+		const chunks: SQLChunk[] = [];
 
-		const chunks = fields.flatMap(({ field }, i) => {
-			const chunk: SQLChunk[] = [];
-
-			if (is(field, SQL.Aliased) && field.isSelectionField) {
-				chunk.push(sql.identifier(field.fieldAlias));
+		let index = 0;
+		for (const { field } of fields) {
+			// Most fields are columns, and a column is none of the other kinds, so they are looked for first
+			if (is(field, Column)) {
+				const tableName = field.table[Table.Symbol.Name];
+				if (field.columnType === 'SQLiteNumericBigInt') {
+					if (isSingleTable) {
+						chunks.push(
+							sql`cast(${sql.identifier(this.casing.getColumnCasing(field))} as text)`,
+						);
+					} else {
+						chunks.push(
+							sql`cast(${sql.identifier(tableName)}.${sql.identifier(this.casing.getColumnCasing(field))} as text)`,
+						);
+					}
+				} else {
+					if (isSingleTable) {
+						chunks.push(sql.identifier(this.casing.getColumnCasing(field)));
+					} else {
+						chunks.push(
+							sql`${sql.identifier(tableName)}.${sql.identifier(this.casing.getColumnCasing(field))}`,
+						);
+					}
+				}
+			} else if (is(field, SQL.Aliased) && field.isSelectionField) {
+				chunks.push(sql.identifier(field.fieldAlias));
 			} else if (is(field, SQL.Aliased) || is(field, SQL)) {
 				const query = is(field, SQL.Aliased) ? field.sql : field;
 
 				if (isSingleTable) {
-					chunk.push(
+					chunks.push(
 						new SQL(
 							query.queryChunks.map((c) => {
 								if (is(c, Column)) {
@@ -201,32 +224,11 @@ export abstract class SQLiteDialect {
 						),
 					);
 				} else {
-					chunk.push(query);
+					chunks.push(query);
 				}
 
 				if (is(field, SQL.Aliased)) {
-					chunk.push(sql` as ${sql.identifier(field.fieldAlias)}`);
-				}
-			} else if (is(field, Column)) {
-				const tableName = field.table[Table.Symbol.Name];
-				if (field.columnType === 'SQLiteNumericBigInt') {
-					if (isSingleTable) {
-						chunk.push(
-							sql`cast(${sql.identifier(this.casing.getColumnCasing(field))} as text)`,
-						);
-					} else {
-						chunk.push(
-							sql`cast(${sql.identifier(tableName)}.${sql.identifier(this.casing.getColumnCasing(field))} as text)`,
-						);
-					}
-				} else {
-					if (isSingleTable) {
-						chunk.push(sql.identifier(this.casing.getColumnCasing(field)));
-					} else {
-						chunk.push(
-							sql`${sql.identifier(tableName)}.${sql.identifier(this.casing.getColumnCasing(field))}`,
-						);
-					}
+					chunks.push(sql` as ${sql.identifier(field.fieldAlias)}`);
 				}
 			} else if (is(field, Subquery)) {
 				const entries = Object.entries(field._.selectedFields) as [
@@ -244,17 +246,16 @@ export abstract class SQLiteDialect {
 						: entry.sql.decoder;
 					if (fieldDecoder) field._.sql.decoder = fieldDecoder;
 				}
-				chunk.push(field);
+				chunks.push(field);
 			}
 
-			if (i < columnsLen - 1) {
-				chunk.push(sql`, `);
+			if (index < lastIndex) {
+				chunks.push(separator);
 			}
+			index++;
+		}
 
-			return chunk;
-		});
-
-		return sql.join(chunks);
+		return new SQL(chunks);
 	}
 
 	private buildJoins(
@@ -357,17 +358,23 @@ export abstract class SQLiteDialect {
 		setOperators,
 	}: SQLiteSelectConfig): SQL {
 		const fieldsList = fieldsFlat ?? orderSelectedFields<SQLiteColumn>(fields);
+		// The name of what is selected from is the same for every field, so it is worked out for the first column only
+		let sourceName: string | undefined;
+		let isSourceNameKnown = false;
 		for (const f of fieldsList) {
+			if (!is(f.field, Column)) continue;
+			if (!isSourceNameKnown) {
+				sourceName = is(table, Subquery)
+					? table._.alias
+					: is(table, SQLiteViewBase)
+					? table[ViewBaseConfig].name
+					: is(table, SQL)
+					? undefined
+					: getTableName(table);
+				isSourceNameKnown = true;
+			}
 			if (
-				is(f.field, Column)
-				&& getTableName(f.field.table)
-					!== (is(table, Subquery)
-						? table._.alias
-						: is(table, SQLiteViewBase)
-						? table[ViewBaseConfig].name
-						: is(table, SQL)
-						? undefined
-						: getTableName(table))
+				getTableName(f.field.table) !== sourceName
 				&& !((table) =>
 					joins?.some(
 						({ alias }) =>
