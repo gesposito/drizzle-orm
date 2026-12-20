@@ -680,12 +680,29 @@ interface RelationalRowMapping {
 		kind: SelectionItemKind;
 		tsKey: string;
 		field: Column | SQL | SQL.Aliased;
+		/** Of a column, so that it is not read from the column, which is a proxy in a relational query, for every value */
+		mapFromDriverValue: Column['mapFromDriverValue'] | undefined;
 		relationTableConfig: TableRelationalConfig;
 		selection: BuildRelationalQueryResult['selection'];
+		/** How to map the rows of a relation, worked out when the first one is mapped */
+		mapping: RelationalRowMapping | undefined;
 	}[];
 }
 
 const relationalRowMappings = new WeakMap<BuildRelationalQueryResult['selection'], RelationalRowMapping>();
+
+function getRelationalRowMapping(
+	tablesConfig: TablesRelationalConfig,
+	tableConfig: TableRelationalConfig,
+	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
+): RelationalRowMapping {
+	let mapping = relationalRowMappings.get(buildQueryResultSelection);
+	if (mapping === undefined || mapping.tableConfig !== tableConfig || mapping.tablesConfig !== tablesConfig) {
+		mapping = buildRelationalRowMapping(tablesConfig, tableConfig, buildQueryResultSelection);
+		relationalRowMappings.set(buildQueryResultSelection, mapping);
+	}
+	return mapping;
+}
 
 function buildRelationalRowMapping(
 	tablesConfig: TablesRelationalConfig,
@@ -698,10 +715,12 @@ function buildRelationalRowMapping(
 		items: buildQueryResultSelection.map((selectionItem) => {
 			const field = selectionItem.field!;
 			let kind: SelectionItemKind;
+			let mapFromDriverValue: Column['mapFromDriverValue'] | undefined;
 			if (selectionItem.isJson) {
 				kind = is(tableConfig.relations[selectionItem.tsKey]!, One) ? SelectionItemKind.One : SelectionItemKind.Many;
 			} else if (is(field, Column)) {
-				kind = field.mapFromDriverValue === Column.prototype.mapFromDriverValue
+				mapFromDriverValue = field.mapFromDriverValue;
+				kind = mapFromDriverValue === Column.prototype.mapFromDriverValue
 					? SelectionItemKind.PlainColumn
 					: SelectionItemKind.Column;
 			} else {
@@ -712,8 +731,10 @@ function buildRelationalRowMapping(
 				kind,
 				tsKey: selectionItem.tsKey,
 				field,
+				mapFromDriverValue,
 				relationTableConfig: tablesConfig[selectionItem.relationTableTsKey!]!,
 				selection: selectionItem.selection,
+				mapping: undefined,
 			};
 		}),
 	};
@@ -731,12 +752,18 @@ export function mapRelationalRow(
 	mapColumnValue: (value: unknown) => unknown = returnValue,
 ): Record<string, unknown> {
 	// What to do with each value depends only on the selection, so it is worked out once and not for every row
-	let mapping = relationalRowMappings.get(buildQueryResultSelection);
-	if (mapping === undefined || mapping.tableConfig !== tableConfig || mapping.tablesConfig !== tablesConfig) {
-		mapping = buildRelationalRowMapping(tablesConfig, tableConfig, buildQueryResultSelection);
-		relationalRowMappings.set(buildQueryResultSelection, mapping);
-	}
+	return mapRelationalRowWith(
+		getRelationalRowMapping(tablesConfig, tableConfig, buildQueryResultSelection),
+		row,
+		mapColumnValue,
+	);
+}
 
+function mapRelationalRowWith(
+	mapping: RelationalRowMapping,
+	row: unknown[],
+	mapColumnValue: (value: unknown) => unknown,
+): Record<string, unknown> {
 	const result: Record<string, unknown> = {};
 
 	let selectionItemIndex = 0;
@@ -749,15 +776,22 @@ export function mapRelationalRow(
 				: rawValue as unknown[] | null | [null];
 
 			if (item.kind === SelectionItemKind.One) {
-				result[item.tsKey] = subRows
-					&& mapRelationalRow(tablesConfig, item.relationTableConfig, subRows, item.selection, mapColumnValue);
+				result[item.tsKey] = subRows && mapRelationalRowWith(
+					item.mapping ??= getRelationalRowMapping(mapping.tablesConfig, item.relationTableConfig, item.selection),
+					subRows,
+					mapColumnValue,
+				);
 				continue;
 			}
 
 			const mappedSubRows: Record<string, unknown>[] = [];
 			for (const subRow of subRows as unknown[][]) {
 				mappedSubRows.push(
-					mapRelationalRow(tablesConfig, item.relationTableConfig, subRow, item.selection, mapColumnValue),
+					mapRelationalRowWith(
+						item.mapping ??= getRelationalRowMapping(mapping.tablesConfig, item.relationTableConfig, item.selection),
+						subRow,
+						mapColumnValue,
+					),
 				);
 			}
 			result[item.tsKey] = mappedSubRows;
@@ -776,7 +810,7 @@ export function mapRelationalRow(
 				break;
 			}
 			case SelectionItemKind.Column: {
-				result[item.tsKey] = (item.field as Column).mapFromDriverValue(value);
+				result[item.tsKey] = item.mapFromDriverValue!.call(item.field as Column, value);
 				break;
 			}
 			case SelectionItemKind.SQL: {
