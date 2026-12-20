@@ -933,19 +933,21 @@ export interface BuildRelationalQueryResult {
 	sql: SQL;
 }
 
-export function mapRelationalRow(
-	rows: Record<string, unknown> | Record<string, unknown>[],
-	isOne: boolean,
-	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
-	/** Needed for SQLite as it returns JSON values as strings */
-	parseJson: boolean = false,
-	/** Needed for SingleStore as it returns JSON arrays as strings */
-	parseJsonIfString: boolean = false,
-	/** Root level data of query is usually not nested in JSON */
-	useJsonMappers: boolean = true,
-): Record<string, unknown> | Record<string, unknown>[] {
-	const maxIdx = isOne ? 1 : (rows as Record<string, unknown>[]).length;
-	const decoders: (undefined | ((v: any) => any))[] = buildQueryResultSelection.map(
+type RelationalValueDecoder = ((value: any) => any) | undefined;
+
+/** How to map the rows of one level of a relational selection. It doesn't depend on the rows, so it's made once */
+interface RelationalRowMapping {
+	selection: BuildRelationalQueryResult['selection'];
+	decoders: RelationalValueDecoder[];
+	/** Mappings of the nested selections, each one made when the first value of its relation is mapped */
+	nested: (RelationalRowMapping | undefined)[];
+}
+
+function makeRelationalRowMapping(
+	selection: BuildRelationalQueryResult['selection'],
+	useJsonMappers: boolean,
+): RelationalRowMapping {
+	const decoders: RelationalValueDecoder[] = selection.map(
 		({ field, fieldType, codec, arrayDimensions, subqueryDecoder }) => {
 			let decoder;
 			switch (fieldType) {
@@ -983,11 +985,24 @@ export function mapRelationalRow(
 		},
 	);
 
+	return { selection, decoders, nested: new Array(selection.length) };
+}
+
+function mapRelationalRowWith(
+	rows: Record<string, unknown> | Record<string, unknown>[],
+	isOne: boolean,
+	mapping: RelationalRowMapping,
+	parseJson: boolean,
+	parseJsonIfString: boolean,
+): Record<string, unknown> | Record<string, unknown>[] {
+	const { selection, decoders, nested } = mapping;
+	const maxIdx = isOne ? 1 : (rows as Record<string, unknown>[]).length;
+
 	for (let i = 0; i < maxIdx; ++i) {
 		const row = (isOne ? rows : (rows as Record<string, unknown>[])[i]) as Record<string, unknown>;
 
-		for (let selectionItemIdx = 0; selectionItemIdx < buildQueryResultSelection.length; ++selectionItemIdx) {
-			const selectionItem = buildQueryResultSelection[selectionItemIdx]!;
+		for (let selectionItemIdx = 0; selectionItemIdx < selection.length; ++selectionItemIdx) {
+			const selectionItem = selection[selectionItemIdx]!;
 
 			if (selectionItem.selection) {
 				if (row[selectionItem.key] === null) continue;
@@ -999,11 +1014,13 @@ export function mapRelationalRow(
 					row[selectionItem.key] = JSON.parse(row[selectionItem.key] as string);
 				}
 
+				const nestedMapping = nested[selectionItemIdx] ??= makeRelationalRowMapping(selectionItem.selection, true);
+
 				if (selectionItem.isArray) {
-					mapRelationalRow(
+					mapRelationalRowWith(
 						row[selectionItem.key] as Array<Record<string, unknown>>,
 						false,
-						selectionItem.selection!,
+						nestedMapping,
 						false,
 						parseJsonIfString,
 					);
@@ -1011,10 +1028,10 @@ export function mapRelationalRow(
 					continue;
 				}
 
-				mapRelationalRow(
+				mapRelationalRowWith(
 					row[selectionItem.key] as Record<string, unknown>,
 					true,
-					selectionItem.selection!,
+					nestedMapping,
 					false,
 					parseJsonIfString,
 				);
@@ -1034,57 +1051,43 @@ export function mapRelationalRow(
 	return rows;
 }
 
-export function mapRelationalRowFromArrays(
-	rows: unknown[][] | unknown[],
+export function mapRelationalRow(
+	rows: Record<string, unknown> | Record<string, unknown>[],
 	isOne: boolean,
 	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
 	/** Needed for SQLite as it returns JSON values as strings */
 	parseJson: boolean = false,
 	/** Needed for SingleStore as it returns JSON arrays as strings */
 	parseJsonIfString: boolean = false,
+	/** Root level data of query is usually not nested in JSON */
+	useJsonMappers: boolean = true,
 ): Record<string, unknown> | Record<string, unknown>[] {
-	const maxIdx = isOne ? 1 : rows.length;
-	const decoders: (undefined | ((v: any) => any))[] = buildQueryResultSelection.map(
-		({ field, fieldType, codec, arrayDimensions, subqueryDecoder }) => {
-			let decoder;
-			switch (fieldType) {
-				case 'Column':
-					decoder = field;
-					break;
-				case 'SQL':
-					decoder = field.decoder;
-					break;
-				case 'SQL.Aliased':
-					decoder = field.sql.decoder;
-					break;
-				case 'Subquery':
-					decoder = subqueryDecoder ?? noopDecoder;
-					break;
-				case 'Nested':
-					decoder = noopDecoder;
-					break;
-				default:
-					decoder = field.getSQL().decoder;
-			}
-
-			return decoder.mapFromDriverValue.isNoop
-				? codec
-					? (value) => codec(value, arrayDimensions!)
-					: undefined
-				: codec
-				? (value) => decoder.mapFromDriverValue(codec(value, arrayDimensions!))
-				: (value) => decoder.mapFromDriverValue(value);
-		},
+	return mapRelationalRowWith(
+		rows,
+		isOne,
+		makeRelationalRowMapping(buildQueryResultSelection, useJsonMappers),
+		parseJson,
+		parseJsonIfString,
 	);
+}
 
+function mapRelationalRowFromArraysWith(
+	rows: unknown[][] | unknown[],
+	isOne: boolean,
+	mapping: RelationalRowMapping,
+	parseJson: boolean,
+	parseJsonIfString: boolean,
+): Record<string, unknown> | Record<string, unknown>[] {
+	const { selection, decoders, nested } = mapping;
+	const maxIdx = isOne ? 1 : rows.length;
 	const results: Record<string, unknown>[] = new Array(maxIdx);
 
 	for (let i = 0; i < maxIdx; ++i) {
 		const row = (isOne ? rows : rows[i]!) as unknown[];
 		const result: Record<string, unknown> = {};
 
-		for (let selectionItemIdx = 0; selectionItemIdx < buildQueryResultSelection.length; ++selectionItemIdx) {
-			const selectionItem = buildQueryResultSelection[selectionItemIdx]!;
+		for (let selectionItemIdx = 0; selectionItemIdx < selection.length; ++selectionItemIdx) {
+			const selectionItem = selection[selectionItemIdx]!;
 			let value = row[selectionItemIdx];
 
 			if (selectionItem.selection) {
@@ -1103,19 +1106,21 @@ export function mapRelationalRowFromArrays(
 					value = JSON.parse(value);
 				}
 
+				const nestedMapping = nested[selectionItemIdx] ??= makeRelationalRowMapping(selectionItem.selection, true);
+
 				if (selectionItem.isArray) {
-					mapRelationalRow(
+					mapRelationalRowWith(
 						value as Array<Record<string, unknown>>,
 						false,
-						selectionItem.selection!,
+						nestedMapping,
 						false,
 						parseJsonIfString,
 					);
 				} else {
-					mapRelationalRow(
+					mapRelationalRowWith(
 						value as Record<string, unknown>,
 						true,
-						selectionItem.selection!,
+						nestedMapping,
 						false,
 						parseJsonIfString,
 					);
@@ -1140,6 +1145,24 @@ export function mapRelationalRowFromArrays(
 	return isOne ? results[0]! : results;
 }
 
+export function mapRelationalRowFromArrays(
+	rows: unknown[][] | unknown[],
+	isOne: boolean,
+	buildQueryResultSelection: BuildRelationalQueryResult['selection'],
+	/** Needed for SQLite as it returns JSON values as strings */
+	parseJson: boolean = false,
+	/** Needed for SingleStore as it returns JSON arrays as strings */
+	parseJsonIfString: boolean = false,
+): Record<string, unknown> | Record<string, unknown>[] {
+	return mapRelationalRowFromArraysWith(
+		rows,
+		isOne,
+		makeRelationalRowMapping(buildQueryResultSelection, false),
+		parseJson,
+		parseJsonIfString,
+	);
+}
+
 export interface RelationalRowsMapper<T = any> {
 	(rows: unknown[][] | Record<string, unknown>[]): T;
 	/** @internal jit mapper's function body for debugging */
@@ -1153,24 +1176,28 @@ export type RelationalRowsMapperGenerator<T = any> = (
 export function makeDefaultRqbMapper<T = any>(
 	{ selection, isFirst, parseJson, parseJsonIfString, rootJsonMappers, arrayModeRoot }: RelationalQueryMapperConfig,
 ): RelationalRowsMapper<T> {
+	// Made for the first rows that are mapped and kept for the next ones: a prepared query maps every result with it
+	let mapping: RelationalRowMapping | undefined;
+
 	return ((rows) => {
 		if (isFirst && !rows[0]) return rows[0];
 
+		mapping ??= makeRelationalRowMapping(selection, arrayModeRoot ? false : rootJsonMappers ?? true);
+
 		return arrayModeRoot
-			? mapRelationalRowFromArrays(
+			? mapRelationalRowFromArraysWith(
 				(isFirst ? rows[0]! : rows) as unknown[][] | unknown[],
 				isFirst,
-				selection,
+				mapping,
 				parseJson,
 				parseJsonIfString,
 			)
-			: mapRelationalRow(
+			: mapRelationalRowWith(
 				(isFirst ? rows[0]! : rows) as Record<string, unknown>[] | Record<string, unknown>,
 				isFirst,
-				selection,
+				mapping,
 				parseJson,
 				parseJsonIfString,
-				rootJsonMappers,
 			);
 	}) as RelationalRowsMapper<T>;
 }

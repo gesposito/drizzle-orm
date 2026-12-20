@@ -1187,6 +1187,52 @@ test('RQB array mode: a nested relation is a json object/array column', () => {
 	`);
 });
 
+test('RQB default mapper: one mapper maps every result of a query', () => {
+	const query = db.query.users.findMany({
+		with: { post: { with: { authors: { extras: { sql: sql`SELECT 1`.mapWith(Number) } } } } },
+	});
+	const config: RelationalQueryMapperConfig = {
+		selection: (<any> query)._toSQL().query.selection,
+		isFirst: false,
+		parseJson: false,
+		parseJsonIfString: false,
+		rootJsonMappers: false,
+		arrayModeRoot: true,
+	};
+	const mapper = makeDefaultRqbMapper(config);
+
+	const author = { id: 2, name: 'b', createdAt: testDateText, isBanned: null, sql: '1' };
+	// No rows, then a row without the relation, then rows with it, nested or not
+	const results: unknown[][][] = [
+		[],
+		[[3, 'c', testDateQueryText, false, null]],
+		[[1, 'a', testDateQueryText, true, { id: 7, authorId: 1, content: 'hi', authors: [] }]],
+		[
+			[1, 'a', testDateQueryText, true, { id: 7, authorId: 1, content: 'hi', authors: [author, { ...author, id: 4 }] }],
+			[3, 'c', testDateQueryText, false, null],
+		],
+		[],
+	];
+
+	for (const rows of results) {
+		const mapped = mapper(structuredClone(rows));
+		expect(mapped).toStrictEqual(makeDefaultRqbMapper(config)(structuredClone(rows)));
+		expect(mapped).toStrictEqual(makeJitRqbMapper(config)(structuredClone(rows)));
+	}
+
+	const mappedAuthor = { id: 2, name: 'b', createdAt: testDate, isBanned: null, sql: 1 };
+	expect(mapper(structuredClone(results[3]!))).toStrictEqual([
+		{
+			id: 1,
+			name: 'a',
+			createdAt: testDate,
+			isBanned: true,
+			post: { id: 7, authorId: 1, content: 'hi', authors: [mappedAuthor, { ...mappedAuthor, id: 4 }] },
+		},
+		{ id: 3, name: 'c', createdAt: testDate, isBanned: false, post: null },
+	]);
+});
+
 test('RQB: extras - decoders', () => {
 	const cus = customType<{ data: Date; driverData: string; jsonData: string }>({
 		codec: 'timestamptz',
